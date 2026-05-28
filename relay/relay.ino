@@ -4,6 +4,10 @@
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <esp_app_format.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_system.h>
 #include "DHT.h"
 
 
@@ -14,6 +18,12 @@
 // -------- SoftAP config (no Internet required) --------
 const char *AP_SSID = "RelayTimer";
 const char *AP_PASS = "relay1234";
+
+// -------- Firmware identity and OTA safety config --------
+const char *FIRMWARE_VERSION = "2.0.0-safe-ota";
+const char *FIRMWARE_PROJECT_NAME = "relay";
+const uint32_t OTA_HEALTH_CHECK_MS = 60000;
+const uint8_t OTA_MAX_BOOT_ATTEMPTS = 3;
 
 // -------- Relay pins --------
 const int RELAY_PINS[3] = { 5, 18, 19 };
@@ -88,6 +98,230 @@ int lastHumidityMode = -1;
 // Tracks OTA upload state so the final response can report precise failure reasons.
 bool otaHasError = false;
 String otaErrorMessage = "";
+
+
+String otaExpectedMd5 = "";
+String otaCandidateVersion = "unknown";
+String otaCandidateProject = "unknown";
+String otaUploadedMd5 = "";
+size_t otaExpectedSize = 0;
+size_t otaWrittenSize = 0;
+bool otaMetadataCaptured = false;
+bool otaImageFinalized = false;
+bool webServerReady = false;
+bool wifiApReady = false;
+bool bootValidationPending = false;
+uint32_t bootValidationStartMs = 0;
+
+bool isHexString(const String &value, size_t expectedLength) {
+	if (value.length() != expectedLength) {
+		return false;
+	}
+	for (size_t i = 0; i < expectedLength; i++) {
+		char c = value[i];
+		bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+		if (!hex) {
+			return false;
+		}
+	}
+	return true;
+}
+
+String bytesToHex(const uint8_t *bytes, size_t len) {
+	const char *digits = "0123456789abcdef";
+	String out;
+	out.reserve(len * 2);
+	for (size_t i = 0; i < len; i++) {
+		out += digits[(bytes[i] >> 4) & 0x0F];
+		out += digits[bytes[i] & 0x0F];
+	}
+	return out;
+}
+
+String partitionSha256Hex(const esp_partition_t *partition) {
+	if (!partition) {
+		return "unavailable";
+	}
+	uint8_t sha[32];
+	if (esp_partition_get_sha256(partition, sha) != ESP_OK) {
+		return "unavailable";
+	}
+	return bytesToHex(sha, sizeof(sha));
+}
+
+const esp_partition_t *findAppPartitionByLabel(const String &label) {
+	if (!label.length()) {
+		return nullptr;
+	}
+	return esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label.c_str());
+}
+
+String currentPartitionLabel() {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	return running ? String(running->label) : "unknown";
+}
+
+String nextPartitionLabel() {
+	const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+	return next ? String(next->label) : "unavailable";
+}
+
+String previousFirmwareVersion() {
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", true);
+	String version = otaPrefs.getString("prev_ver", "none");
+	otaPrefs.end();
+	return version;
+}
+
+String previousPartitionLabel() {
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", true);
+	String label = otaPrefs.getString("prev_label", "");
+	otaPrefs.end();
+	return label;
+}
+
+bool rollbackAvailable() {
+	return findAppPartitionByLabel(previousPartitionLabel()) != nullptr;
+}
+
+String currentFirmwareJson() {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	String json = "{";
+	json += "\"version\":\"" + String(FIRMWARE_VERSION) + "\",";
+	json += "\"build\":\"" + String(__DATE__) + " " + String(__TIME__) + "\",";
+	json += "\"project\":\"" + String(FIRMWARE_PROJECT_NAME) + "\",";
+	json += "\"partition\":\"" + currentPartitionLabel() + "\",";
+	json += "\"next_partition\":\"" + nextPartitionLabel() + "\",";
+	json += "\"sha256\":\"" + partitionSha256Hex(running) + "\",";
+	json += "\"previous_version\":\"" + previousFirmwareVersion() + "\",";
+	json += "\"previous_partition\":\"" + previousPartitionLabel() + "\",";
+	json += "\"rollback_available\":" + String(rollbackAvailable() ? "true" : "false") + ",";
+	json += "\"boot_pending\":" + String(bootValidationPending ? "true" : "false") + ",";
+	json += "\"health_timeout_ms\":" + String(OTA_HEALTH_CHECK_MS);
+	json += "}";
+	return json;
+}
+
+bool parseFirmwareAppDesc(uint8_t *data, size_t len, esp_app_desc_t &desc) {
+	size_t offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+	if (len < offset + sizeof(esp_app_desc_t)) {
+		return false;
+	}
+	memcpy(&desc, data + offset, sizeof(esp_app_desc_t));
+	return desc.magic_word == ESP_APP_DESC_MAGIC_WORD;
+}
+
+void rememberCurrentFirmwareAsBackup(const String &candidateVersion, const String &candidateMd5, size_t candidateSize) {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", false);
+	otaPrefs.putString("prev_label", running ? running->label : "");
+	otaPrefs.putString("prev_ver", FIRMWARE_VERSION);
+	otaPrefs.putString("prev_build", String(__DATE__) + " " + String(__TIME__));
+	otaPrefs.putString("prev_sha", partitionSha256Hex(running));
+	otaPrefs.putString("new_ver", candidateVersion);
+	otaPrefs.putString("new_md5", candidateMd5);
+	otaPrefs.putUInt("new_size", candidateSize);
+	otaPrefs.putBool("pending", false);
+	otaPrefs.putUChar("attempts", 0);
+	otaPrefs.end();
+}
+
+void markNewFirmwarePending() {
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", false);
+	otaPrefs.putBool("pending", true);
+	otaPrefs.putUChar("attempts", 0);
+	otaPrefs.end();
+}
+
+void clearOtaPendingState() {
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", false);
+	otaPrefs.putBool("pending", false);
+	otaPrefs.putUChar("attempts", 0);
+	otaPrefs.end();
+}
+
+void rollbackToPreviousFirmware(const char *reason) {
+	Serial.printf("[OTA] Rollback requested: %s\n", reason);
+	String label = previousPartitionLabel();
+	const esp_partition_t *previous = findAppPartitionByLabel(label);
+	if (!previous) {
+		Serial.println("[OTA] No previous OTA partition recorded; rollback unavailable.");
+		return;
+	}
+	if (esp_ota_set_boot_partition(previous) != ESP_OK) {
+		Serial.println("[OTA] Could not select previous partition for rollback.");
+		return;
+	}
+	clearOtaPendingState();
+	delay(300);
+	ESP.restart();
+}
+
+void beginBootValidation() {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	esp_ota_img_states_t otaState;
+	bool idfPending = running && esp_ota_get_state_partition(running, &otaState) == ESP_OK && otaState == ESP_OTA_IMG_PENDING_VERIFY;
+
+	Preferences otaPrefs;
+	otaPrefs.begin("ota", false);
+	bool pending = otaPrefs.getBool("pending", false) || idfPending;
+	if (pending) {
+		uint8_t attempts = otaPrefs.getUChar("attempts", 0) + 1;
+		otaPrefs.putBool("pending", true);
+		otaPrefs.putUChar("attempts", attempts);
+		bootValidationPending = true;
+		bootValidationStartMs = millis();
+		Serial.printf("[OTA] Pending firmware validation boot attempt %u/%u\n", attempts, OTA_MAX_BOOT_ATTEMPTS);
+		if (attempts > OTA_MAX_BOOT_ATTEMPTS) {
+			otaPrefs.end();
+			rollbackToPreviousFirmware("boot attempts exceeded");
+			return;
+		}
+	}
+	otaPrefs.end();
+}
+
+bool firmwareHealthCheckPassed() {
+	if (!wifiApReady || !webServerReady) {
+		return false;
+	}
+	IPAddress ip = WiFi.softAPIP();
+	if (ip == IPAddress(0, 0, 0, 0)) {
+		return false;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (digitalRead(RELAY_PINS[i]) != RELAY_ON_LEVEL && digitalRead(RELAY_PINS[i]) != RELAY_OFF_LEVEL) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void serviceBootValidation(uint32_t nowMs) {
+	if (!bootValidationPending) {
+		return;
+	}
+	if (nowMs - bootValidationStartMs < OTA_HEALTH_CHECK_MS) {
+		return;
+	}
+	if (!firmwareHealthCheckPassed()) {
+		rollbackToPreviousFirmware("health check failed");
+		return;
+	}
+	esp_err_t markResult = esp_ota_mark_app_valid_cancel_rollback();
+	if (markResult == ESP_OK) {
+		Serial.println("[OTA] New firmware marked valid.");
+	} else {
+		Serial.printf("[OTA] Firmware validation state cleared in app metadata only; ESP result=%d\n", markResult);
+	}
+	clearOtaPendingState();
+	bootValidationPending = false;
+}
 
 // Utility for building checkbox attributes in generated HTML.
 String boolChecked(bool value) {
@@ -592,94 +826,47 @@ String buildPage() {
 }
 
 // Builds OTA update page and upload logic.
-// Upload uses XMLHttpRequest so progress can be shown in real time.
+// Operators must enter the expected MD5 from the compiled .bin before upload.
 String buildOtaPage() {
 	String html;
-	html.reserve(3800);
+	html.reserve(9000);
 	html = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
 	html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-	html += "<title>OTA Update</title>";
+	html += "<title>Safe OTA Update</title>";
 	html += "<style>";
-	html += ":root{--steel:#1c232b;--steel-2:#2a333d;--steel-3:#3b4652;--concrete:#c7c9cc;--hazard:#f5c400;--warn:#ef4444;--line:rgba(255,255,255,.12);}";
-	html += "*{box-sizing:border-box;}";
-	html += "body{font-family:'Trebuchet MS','Lucida Sans Unicode','Lucida Grande',sans-serif;margin:16px;background:repeating-linear-gradient(135deg,#0f141a 0,#0f141a 12px,#111820 12px,#111820 24px),linear-gradient(180deg,var(--steel),#0d1117);color:#f3f4f6;}";
-	html += ".card{max-width:520px;margin:40px auto;padding:24px 20px;border-radius:12px;background:linear-gradient(180deg,var(--steel),var(--steel-2));border:1px solid rgba(255,255,255,.08);box-shadow:0 10px 24px rgba(0,0,0,.45);}";
-	html += ".header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;}";
-	html += ".brand{display:flex;align-items:center;gap:14px;}";
-	html += ".logo-mark{width:56px;height:56px;flex:0 0 auto;display:block;filter:drop-shadow(0 6px 10px rgba(0,0,0,.3));}";
-	html += ".title{font-size:22px;font-weight:900;color:#f8fafc;letter-spacing:.6px;text-transform:uppercase;}";
-	html += ".subtitle{font-size:12px;color:#cbd5e1;letter-spacing:.4px;}";
-	html += ".info{margin-bottom:16px;padding:12px 14px;border-radius:8px;background:linear-gradient(180deg,var(--steel-2),var(--steel-3));border:1px solid var(--line);font-size:13px;color:#cbd5e1;line-height:1.6;}";
-	html += ".info code{color:var(--hazard);background:#0f141a;padding:1px 5px;border-radius:4px;font-size:12px;}";
-	html += "input[type='file']{display:block;width:100%;padding:8px 10px;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#0f141a;color:#f3f4f6;font-size:13px;margin-bottom:14px;cursor:pointer;}";
-	html += "input[type='file']::file-selector-button{background:var(--steel-3);color:#f3f4f6;border:1px solid rgba(255,255,255,.2);border-radius:4px;padding:4px 10px;cursor:pointer;margin-right:10px;}";
-	html += ".progress-wrap{width:100%;height:22px;background:#0f141a;border-radius:6px;border:1px solid var(--line);overflow:hidden;margin-bottom:10px;}";
-	html += ".progress-bar{height:100%;width:0%;background:linear-gradient(90deg,var(--hazard),#f59e0b);border-radius:6px;text-align:center;font-size:12px;font-weight:900;color:#1f2937;line-height:22px;transition:width .2s ease;}";
-	html += ".meta{font-size:12px;color:#cbd5e1;min-height:18px;margin-bottom:14px;}";
-	html += ".actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;}";
-	html += ".btn{padding:10px 16px;font-size:14px;border:none;border-radius:6px;font-weight:900;cursor:pointer;box-shadow:0 6px 14px rgba(0,0,0,.35);text-transform:uppercase;letter-spacing:.4px;transition:transform .1s ease;text-decoration:none;display:inline-block;}";
-	html += ".btn-upload{background:linear-gradient(135deg,#f5c400,#f59e0b);color:#1f2937;border:1px solid #fcd34d;}";
-	html += ".btn-back{background:linear-gradient(135deg,#3b4652,#2a333d);color:#f3f4f6;border:1px solid rgba(255,255,255,.15);}";
-	html += ".btn:active{transform:translateY(1px);}";
-	html += ".btn:disabled{opacity:.5;cursor:not-allowed;}";
-	html += "@media(max-width:560px){.card{padding:16px;} .actions{flex-direction:column;} .btn{width:100%;text-align:center;}}";
-	html += "</style></head><body><div class='card'>";
-	html += "<div class='header'><div class='brand'>";
+	html += ":root{--bg:#eef3f8;--panel:#fff;--ink:#17202a;--muted:#667085;--line:#d9e2ec;--blue:#2563eb;--green:#16a34a;--red:#dc2626;--amber:#d97706;--dark:#111827;}";
+	html += "*{box-sizing:border-box;}body{margin:0;background:var(--bg);font-family:Arial,'Helvetica Neue',sans-serif;color:var(--ink);font-size:14px;}.page{max-width:860px;margin:0 auto;padding:16px;}";
+	html += ".top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;}.brand{display:flex;align-items:center;gap:12px;}.logo-mark{width:48px;height:48px;}.title{font-size:21px;font-weight:800;}.sub{font-size:12px;color:var(--muted);margin-top:3px;}";
+	html += ".panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:12px;box-shadow:0 8px 24px rgba(15,23,42,.06);}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;}.item{background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:10px;}.k{font-size:11px;color:var(--muted);font-weight:800;text-transform:uppercase;}.v{font-size:13px;font-weight:800;margin-top:5px;word-break:break-all;}";
+	html += ".info{font-size:13px;color:#344054;line-height:1.5;background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px;}label{display:block;font-size:13px;color:#344054;font-weight:800;margin:10px 0 6px;}input[type='file'],input[type='text']{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#111827;}";
+	html += ".progress-wrap{height:22px;background:#e5eaf0;border-radius:6px;overflow:hidden;border:1px solid var(--line);margin:12px 0 8px;}.progress-bar{height:100%;width:0%;background:var(--blue);color:#fff;text-align:center;line-height:22px;font-size:12px;font-weight:800;transition:width .2s ease;}";
+	html += ".status{font-size:13px;color:var(--muted);min-height:20px;line-height:1.5;}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;}.btn{min-height:40px;padding:9px 14px;border-radius:6px;border:1px solid transparent;font-size:14px;font-weight:800;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;}.primary{background:var(--blue);color:#fff;border-color:#1d4ed8;}.secondary{background:#fff;color:var(--dark);border-color:#cbd5e1;}.danger{background:#fff;color:var(--red);border-color:#fecaca;}.btn:disabled{opacity:.55;cursor:not-allowed;}";
+	html += "@media(max-width:640px){.page{padding:10px;}.top{align-items:flex-start;}.title{font-size:17px;}.logo-mark{width:42px;height:42px;}.grid{grid-template-columns:1fr;}.actions{flex-direction:column;}.btn{width:100%;}}";
+	html += "</style></head><body><div class='page'>";
+	html += "<div class='top'><div class='brand'>";
 	html += buildCompanyLogo();
-	html += "<div><div class='title'>Digital Engineering Tech</div><div class='subtitle'>OTA Firmware Update</div></div></div></div>";
-	html += "<div class='info'>Select a compiled firmware <code>.bin</code> file from your computer and click <strong>Upload Firmware</strong>. The device will restart automatically when the update succeeds.</div>";
+	html += "<div><div class='title'>Digital Engineering Tech</div><div class='sub'>Safe OTA Firmware Update</div></div></div><a href='/' class='btn secondary'>Back</a></div>";
+	html += "<div class='panel'><div class='grid'>";
+	html += "<div class='item'><div class='k'>Current Version</div><div class='v' id='curVer'>" + String(FIRMWARE_VERSION) + "</div></div>";
+	html += "<div class='item'><div class='k'>Current Build</div><div class='v'>" + String(__DATE__) + " " + String(__TIME__) + "</div></div>";
+	html += "<div class='item'><div class='k'>Running Partition</div><div class='v' id='curPart'>" + currentPartitionLabel() + "</div></div>";
+	html += "<div class='item'><div class='k'>Next OTA Partition</div><div class='v' id='nextPart'>" + nextPartitionLabel() + "</div></div>";
+	html += "<div class='item'><div class='k'>Current SHA-256</div><div class='v' id='curSha'>" + partitionSha256Hex(esp_ota_get_running_partition()) + "</div></div>";
+	html += "<div class='item'><div class='k'>Previous Firmware</div><div class='v' id='prevVer'>" + previousFirmwareVersion() + "</div></div>";
+	html += "</div></div>";
+	html += "<div class='panel'><div class='info'>Before upload, calculate the MD5 of the exact <code>.bin</code> file and paste it below. The device rejects wrong size, wrong firmware header, wrong project name, partial uploads, and MD5 mismatch. The current firmware remains in the previous OTA partition until the new firmware passes boot validation.</div>";
 	html += "<form id='otaForm'>";
-	html += "<input type='file' id='firmware' accept='.bin' required>";
-	html += "<div class='progress-wrap'><div class='progress-bar' id='bar'></div></div>";
-	html += "<div class='meta' id='status'>No file selected.</div>";
-	html += "<div class='actions'>";
-	html += "<button class='btn btn-upload' type='submit' id='uploadBtn'>Upload Firmware</button>";
-	html += "<a href='/' class='btn btn-back'>Back to Control Panel</a>";
-	html += "</div></form>";
+	html += "<label>Firmware .bin file</label><input type='file' id='firmware' accept='.bin' required>";
+	html += "<label>Expected MD5 checksum</label><input type='text' id='md5' maxlength='32' minlength='32' placeholder='32 hex characters' required>";
+	html += "<div class='progress-wrap'><div class='progress-bar' id='bar'></div></div><div class='status' id='status'>No file selected.</div>";
+	html += "<div class='actions'><button class='btn primary' type='submit' id='uploadBtn'>Validate & Upload</button><button class='btn danger' type='button' id='rollbackBtn'>Restore Previous Firmware</button></div></form></div>";
 	html += "<script>";
-	html += "const fileInput=document.getElementById('firmware');";
-	html += "const statusEl=document.getElementById('status');";
-	html += "const bar=document.getElementById('bar');";
-	html += "const uploadBtn=document.getElementById('uploadBtn');";
-	html += "let uploadReachedEnd=false;";
-	html += "fileInput.addEventListener('change',function(){";
-	html += "statusEl.textContent=this.files.length?'File ready: '+this.files[0].name+' ('+Math.round(this.files[0].size/1024)+' KB)':'No file selected.';";
-	html += "});";
-	html += "document.getElementById('otaForm').addEventListener('submit',function(e){";
-	html += "e.preventDefault();";
-	html += "const file=fileInput.files[0];";
-	html += "if(!file){alert('Please select a .bin firmware file.');return;}";
-	html += "uploadReachedEnd=false;";
-	html += "uploadBtn.disabled=true;uploadBtn.textContent='Uploading...';";
-	html += "bar.style.width='0%';bar.textContent='0%';bar.style.background='linear-gradient(90deg,#f5c400,#f59e0b)';";
-	html += "statusEl.textContent='Uploading firmware, please wait...';";
-	html += "const xhr=new XMLHttpRequest();";
-	html += "xhr.upload.addEventListener('progress',function(ev){";
-	html += "if(ev.lengthComputable){const p=Math.round(ev.loaded/ev.total*100);bar.style.width=p+'%';bar.textContent=p+'%';if(p>=100&&!uploadReachedEnd){uploadReachedEnd=true;bar.style.background='linear-gradient(90deg,#22c55e,#16a34a)';statusEl.textContent='Upload 100% complete. Firmware update successful, device is rebooting...';}}";
-	html += "});";
-	html += "function markSuccess(msg){";
-	html += "bar.style.width='100%';bar.textContent='100%';bar.style.background='linear-gradient(90deg,#22c55e,#16a34a)';";
-	html += "statusEl.textContent=msg||'Upload completed. Device is rebooting...';";
-	html += "}";
-	html += "function markFailure(msg){";
-	html += "bar.style.background='linear-gradient(90deg,#ef4444,#b91c1c)';";
-	html += "statusEl.textContent='Update failed: '+(msg||'Unknown error');";
-	html += "uploadBtn.disabled=false;uploadBtn.textContent='Upload Firmware';";
-	html += "}";
-	html += "xhr.onreadystatechange=function(){";
-	html += "if(xhr.readyState===4){";
-	html += "if((xhr.status===200&&xhr.responseText.indexOf('OK')>=0)||(xhr.status===0&&uploadReachedEnd)){";
-	html += "markSuccess(xhr.responseText);";
-	html += "}else{";
-	html += "markFailure(xhr.responseText);";
-	html += "}}}; ";
-	html += "xhr.onerror=function(){if(uploadReachedEnd){markSuccess('Upload complete. Device rebooting...');}else{markFailure('Network error during upload.');}};";
-	html += "xhr.onabort=function(){if(uploadReachedEnd){markSuccess('Upload complete. Device rebooting...');}else{markFailure('Upload was aborted.');}};";
-	html += "xhr.open('POST','/ota/update');";
-	html += "xhr.setRequestHeader('Content-Type','application/octet-stream');";
-	html += "xhr.setRequestHeader('X-File-Name',file.name);";
-	html += "xhr.send(file);";
-	html += "});";
+	html += "const fileInput=document.getElementById('firmware'),md5Input=document.getElementById('md5'),statusEl=document.getElementById('status'),bar=document.getElementById('bar'),uploadBtn=document.getElementById('uploadBtn'),rollbackBtn=document.getElementById('rollbackBtn');";
+	html += "function setStatus(msg){statusEl.textContent=msg;}function setBar(p,c){bar.style.width=p+'%';bar.textContent=p+'%';if(c)bar.style.background=c;}function validMd5(v){return /^[a-fA-F0-9]{32}$/.test(v);}";
+	html += "async function refreshInfo(){try{const r=await fetch('/ota/info');const j=await r.json();document.getElementById('curVer').textContent=j.version;document.getElementById('curPart').textContent=j.partition;document.getElementById('nextPart').textContent=j.next_partition;document.getElementById('curSha').textContent=j.sha256;document.getElementById('prevVer').textContent=j.previous_version+' '+(j.rollback_available?'('+j.previous_partition+')':'');rollbackBtn.disabled=!j.rollback_available;}catch(e){}}";
+	html += "fileInput.addEventListener('change',function(){setStatus(this.files.length?'File ready: '+this.files[0].name+' ('+Math.round(this.files[0].size/1024)+' KB)':'No file selected.');});";
+	html += "document.getElementById('otaForm').addEventListener('submit',function(e){e.preventDefault();const file=fileInput.files[0];const md5=md5Input.value.trim().toLowerCase();if(!file){alert('Select a .bin file.');return;}if(!validMd5(md5)){alert('Enter the expected 32-character MD5 checksum.');return;}uploadBtn.disabled=true;setBar(0,'#2563eb');setStatus('Uploading and validating...');const xhr=new XMLHttpRequest();xhr.upload.onprogress=function(ev){if(ev.lengthComputable){setBar(Math.round(ev.loaded/ev.total),'#2563eb');}};xhr.onreadystatechange=function(){if(xhr.readyState===4){if(xhr.status===200&&xhr.responseText.indexOf('OK')>=0){setBar(100,'#16a34a');setStatus(xhr.responseText+' Reconnect after reboot.');}else{setBar(100,'#dc2626');setStatus('Update failed: '+xhr.responseText);uploadBtn.disabled=false;}}};xhr.onerror=function(){setStatus('Network error. If progress was not complete, retry with the same known-good firmware.');uploadBtn.disabled=false;};xhr.open('POST','/ota/update');xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.setRequestHeader('X-File-Name',file.name);xhr.setRequestHeader('X-Firmware-MD5',md5);xhr.send(file);});";
+	html += "rollbackBtn.addEventListener('click',async function(){if(!confirm('Restore previous firmware and reboot now?'))return;rollbackBtn.disabled=true;try{const r=await fetch('/ota/rollback',{method:'POST'});setStatus(await r.text());}catch(e){setStatus('Rollback request failed.');rollbackBtn.disabled=false;}});refreshInfo();";
 	html += "</script></div></body></html>";
 	return html;
 }
@@ -842,19 +1029,31 @@ void setupWeb() {
 		request->send(200, "text/html", buildOtaPage());
 	});
 
-	// OTA upload endpoint.
-	// First lambda: final response/restart handling.
-	// Second lambda: chunked firmware write handler.
+	server.on("/ota/info", HTTP_GET, [](AsyncWebServerRequest *request) {
+		request->send(200, "application/json", currentFirmwareJson());
+	});
+
+	server.on("/ota/rollback", HTTP_POST, [](AsyncWebServerRequest *request) {
+		if (!rollbackAvailable()) {
+			request->send(409, "text/plain", "Rollback unavailable: no previous firmware partition is recorded.");
+			return;
+		}
+		request->send(200, "text/plain", "Rollback scheduled. Device is rebooting to previous firmware...");
+		rollbackToPreviousFirmware("manual web rollback");
+	});
+
+	// OTA upload endpoint with partition backup metadata, app header checks, and MD5 validation.
 	server.on(
 	  "/ota/update", HTTP_POST,
 	  [](AsyncWebServerRequest *request) {
-		  bool ok = !otaHasError && !Update.hasError();
+		  bool ok = !otaHasError && !Update.hasError() && otaImageFinalized;
 		  AsyncWebServerResponse *response = request->beginResponse(
 		    ok ? 200 : 500, "text/plain",
-		    ok ? "OK: Update successful. Device is rebooting..." : "ERROR: " + (otaErrorMessage.length() ? otaErrorMessage : "Update failed. Check firmware file."));
+		    ok ? "OK: Update validated. Previous firmware is preserved. Device is rebooting into pending firmware..." : "ERROR: " + (otaErrorMessage.length() ? otaErrorMessage : "Update failed. Check firmware file, MD5, and partition layout."));
 		  response->addHeader("Connection", "close");
 		  request->send(response);
 		  if (ok) {
+			  markNewFirmwarePending();
 			  delay(900);
 			  ESP.restart();
 		  }
@@ -864,26 +1063,67 @@ void setupWeb() {
 		  if (!index) {
 			  otaHasError = false;
 			  otaErrorMessage = "";
+			  otaExpectedMd5 = "";
+			  otaCandidateVersion = "unknown";
+			  otaCandidateProject = "unknown";
+			  otaUploadedMd5 = "";
+			  otaExpectedSize = total;
+			  otaWrittenSize = 0;
+			  otaMetadataCaptured = false;
+			  otaImageFinalized = false;
+
 			  String filename = request->hasHeader("X-File-Name") ? request->getHeader("X-File-Name")->value() : "firmware.bin";
-			  Serial.printf("[OTA] Start: %s (%u bytes)\n", filename.c_str(), static_cast<unsigned int>(total));
-			  if (total == 0) {
+			  otaExpectedMd5 = request->hasHeader("X-Firmware-MD5") ? request->getHeader("X-Firmware-MD5")->value() : "";
+			  otaExpectedMd5.toLowerCase();
+			  Serial.printf("[OTA] Start: %s (%u bytes) target=%s\n", filename.c_str(), static_cast<unsigned int>(total), nextPartitionLabel().c_str());
+
+			  const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+			  if (!next) {
 				  otaHasError = true;
-				  otaErrorMessage = "Empty upload.";
+				  otaErrorMessage = "No OTA update partition found. Use a dual-OTA partition table.";
 				  return;
 			  }
-			  if (data[0] != 0xE9) {
+			  if (total == 0 || total > next->size) {
+				  otaHasError = true;
+				  otaErrorMessage = "Firmware size is invalid or larger than the next OTA partition.";
+				  return;
+			  }
+			  if (!isHexString(otaExpectedMd5, 32)) {
+				  otaHasError = true;
+				  otaErrorMessage = "Expected MD5 checksum is required and must be 32 hex characters.";
+				  return;
+			  }
+			  if (len == 0 || data[0] != 0xE9) {
 				  otaHasError = true;
 				  otaErrorMessage = "Invalid firmware header. Upload the application .bin file only.";
-				  Serial.printf("[OTA] Invalid magic byte: 0x%02X\n", data[0]);
 				  return;
 			  }
+
+			  esp_app_desc_t appDesc;
+			  if (!parseFirmwareAppDesc(data, len, appDesc)) {
+				  otaHasError = true;
+				  otaErrorMessage = "Could not read ESP32 app descriptor from firmware image.";
+				  return;
+			  }
+			  otaCandidateVersion = String(appDesc.version);
+			  otaCandidateProject = String(appDesc.project_name);
+			  if (otaCandidateProject.indexOf(FIRMWARE_PROJECT_NAME) < 0) {
+				  otaHasError = true;
+				  otaErrorMessage = "Firmware project name mismatch. Expected relay firmware, got: " + otaCandidateProject;
+				  return;
+			  }
+
+			  rememberCurrentFirmwareAsBackup(otaCandidateVersion, otaExpectedMd5, total);
+			  Update.setMD5(otaExpectedMd5.c_str());
 			  if (!Update.begin(total, U_FLASH)) {
 				  otaHasError = true;
 				  otaErrorMessage = "Not enough OTA space or partition mismatch.";
 				  Update.printError(Serial);
 				  return;
 			  }
+			  otaMetadataCaptured = true;
 		  }
+
 		  if (otaHasError) {
 			  return;
 		  }
@@ -893,12 +1133,22 @@ void setupWeb() {
 			  Update.printError(Serial);
 			  return;
 		  }
+		  otaWrittenSize += len;
+
 		  if (index + len == total) {
+			  if (otaWrittenSize != otaExpectedSize) {
+				  otaHasError = true;
+				  otaErrorMessage = "Partial upload rejected: received size does not match expected size.";
+				  Update.abort();
+				  return;
+			  }
 			  if (Update.end(true)) {
-				  Serial.printf("[OTA] Success: %u bytes\n", index + len);
+				  otaUploadedMd5 = Update.md5String();
+				  otaImageFinalized = true;
+				  Serial.printf("[OTA] Success: %u bytes version=%s project=%s md5=%s\n", static_cast<unsigned int>(otaWrittenSize), otaCandidateVersion.c_str(), otaCandidateProject.c_str(), otaUploadedMd5.c_str());
 			  } else {
 				  otaHasError = true;
-				  otaErrorMessage = "Could not activate the firmware. The .bin may be corrupted or built for a different partition layout.";
+				  otaErrorMessage = "Could not activate firmware. MD5, image corruption, or partition layout mismatch.";
 				  Update.printError(Serial);
 			  }
 		  }
@@ -911,6 +1161,7 @@ void setupWeb() {
 
 	// Start accepting HTTP requests.
 	server.begin();
+	webServerReady = true;
 }
 
 // Configures all relay pins as outputs and defaults them OFF.
@@ -930,11 +1181,12 @@ void setup() {
 	dht.begin();
 	// Load saved workflow/settings.
 	loadSteps();
+	beginBootValidation();
 
 	// Start AP mode and DNS redirect for local control UI.
 	WiFi.mode(WIFI_AP);
 	WiFi.setSleep(false);
-	WiFi.softAP(AP_SSID, AP_PASS);
+	wifiApReady = WiFi.softAP(AP_SSID, AP_PASS);
 	IPAddress apIp = WiFi.softAPIP();
 	Serial.print("[LOG] SoftAP SSID: ");
 	Serial.println(AP_SSID);
@@ -951,6 +1203,7 @@ void setup() {
 void loop() {
 	dnsServer.processNextRequest();
 	uint32_t nowMs = millis();
+	serviceBootValidation(nowMs);
 	updateDhtAndControlLogic(nowMs);
 	if (nowMs - lastRelayUpdateMs >= RELAY_UPDATE_INTERVAL_MS) {
 		lastRelayUpdateMs = nowMs;
