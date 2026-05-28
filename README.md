@@ -1,4 +1,4 @@
-# MyAnSeed IoT Relay Controller
+# MyanSEED FARM IoT Relay Controller
 
 **ESP32 Smart Farm Relay Controller with Safe OTA Firmware Updates, Backup & Rollback**
 
